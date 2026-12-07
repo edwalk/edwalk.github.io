@@ -1,6 +1,30 @@
 """Markdown-to-HTML rendering for build.py: a block parser and an inline renderer.
 
-Standard library only. Supports the subset documented in plan.md (Task 3).
+Standard library only. The supported subset:
+
+Blocks
+- `#` to `####` headings, with slug ids (duplicates get `-2`, `-3`)
+- paragraphs; consecutive lines join with a space
+- fenced code: three backticks, optional language as the first word of the
+  info string (anything after it is ignored), closed by a line of three backticks
+- `>` blockquotes, parsed recursively
+- `- ` / `* ` unordered and `1. ` ordered lists; lines indented 2+ spaces
+  continue an item, so lists nest
+- `---`, `***` or `___` rules
+- pipe tables with `:` alignment in the separator row
+- raw HTML: a block starting with `<` and a letter passes through verbatim
+  up to the next blank line
+
+Inline
+- `code` spans, `**bold**`, `*italic*` and `_italic_` (not inside words)
+- `[text](url)` and `[text](url "title")` links, `![alt](src)` images; a URL
+  may contain one level of balanced parentheses
+- `<https://example.com>` autolinks
+- backslash escapes; two trailing spaces or a trailing backslash give `<br>`
+- everything else is HTML-escaped
+
+Not supported: setext headings, indented code blocks, reference-style links,
+footnotes, task lists, definition lists.
 """
 import html
 import re
