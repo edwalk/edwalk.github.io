@@ -1,22 +1,32 @@
 """Static site generator for "From the Nosebleeds".
 
 Usage:
-    python3 build.py              build into dist/ (same as "build")
-    python3 build.py build        build into dist/
-    python3 build.py serve        build, serve and rebuild on change (not implemented yet)
-    python3 build.py new TITLE    scaffold a post (not implemented yet)
+    python3 build.py                        build into dist/ (same as "build")
+    python3 build.py build [--drafts]       build into dist/
+    python3 build.py serve [--port N] [--drafts]
+                                            build, serve on 127.0.0.1, rebuild on change
+    python3 build.py new "Post title"       scaffold a draft post in content/posts/
 
-Standard library only (Python 3.12+).
+Standard library only (Python 3.12+). Markdown rendering lives in mdrender.py.
 """
 import argparse
+import functools
 import html
 import re
 import shutil
 import sys
-import unicodedata
+import threading
+import time
+import tomllib
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from email.utils import format_datetime
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
+
+from mdrender import render_inline, render_markdown, slugify
 
 SITE = {
     "title": "From the Nosebleeds",
@@ -72,12 +82,6 @@ def parse_front_matter(text: str) -> tuple[dict, str]:
 def parse_date(value: str) -> date:
     """Accept YYYY-MM-DD or a full ISO timestamp; keep only the date part."""
     return datetime.fromisoformat(value.strip()).date()
-
-
-def slugify(text: str) -> str:
-    """Lowercase ASCII slug: accents dropped, other runs of characters become '-'."""
-    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")
 
 
 @dataclass
@@ -147,7 +151,8 @@ def load_posts(include_drafts: bool) -> list[Post]:
             raise ValueError(f"{source.name}: duplicate slug {slug!r} (also {seen[slug].name})")
         seen[slug] = source
 
-        description = str(meta["description"]) if "description" in meta else _default_description(body)
+        # An empty "description:" line means "use the generated one".
+        description = str(meta.get("description") or "").strip() or _default_description(body)
         posts.append(Post(
             title=str(title),
             date=post_date,
@@ -163,332 +168,453 @@ def load_posts(include_drafts: bool) -> list[Post]:
     return posts
 
 
-# --- Markdown -------------------------------------------------------------
-
-MAX_NEST = 8  # blockquote/list nesting beyond this is treated as plain text
-TOKEN = re.compile("\x00(\\d+)\x00")
-CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
-BACKSLASH = re.compile(r"\\([\\`*_\[\]()#\-.!|<>])")
-IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)")
-LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)")
-AUTOLINK = re.compile(r"&lt;(https?://.+?)&gt;")
-BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
-ITALIC_STAR = re.compile(r"(?<![*\w])\*(?=\S)(.+?)(?<=\S)\*(?![*\w])")
-ITALIC_UNDER = re.compile(r"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)")
-HEADING = re.compile(r"(#{1,4}) (.+)")
-FENCE = re.compile(r"```\s*([^`\s]*)\s*")
-HR = re.compile(r"-{3,}|\*{3,}|_{3,}")
-UL = re.compile(r"([-*]) (.*)")
-OL = re.compile(r"(\d+)\. (.*)")
-RAW_HTML = re.compile(r"<[a-zA-Z][a-zA-Z0-9-]*(?:\s|/?>|$)")
-ALIGN_CELL = re.compile(r":?-+:?")
+esc = html.escape  # use on every value that comes from content
+PLACEHOLDER = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+READING_WPM = 220
+FEED_LIMIT = 20
 
 
-def render_inline(text: str) -> str:
-    """Render one line (or joined paragraph) of inline Markdown to HTML.
+def render_template(name: str, **ctx) -> str:
+    """Fill {{ key }} slots in templates/<name>. Values are inserted as given (callers escape)."""
+    text = (TEMPLATES / name).read_text(encoding="utf-8")
 
-    Code spans, escapes and generated tags are stashed as placeholder tokens so
-    that later steps cannot touch their contents.
-    """
-    slots: list[str] = []
+    def substitute(m: re.Match) -> str:
+        key = m.group(1)
+        if key not in ctx:
+            raise KeyError(f"template {name!r} has no value for {key!r}")
+        return str(ctx[key])
 
-    def stash(fragment: str) -> str:
-        slots.append(fragment)
-        return f"\x00{len(slots) - 1}\x00"
-
-    def restore(s: str) -> str:
-        while TOKEN.search(s):
-            s = TOKEN.sub(lambda m: slots[int(m.group(1))], s)
-        return s
-
-    def attr(s: str) -> str:
-        """Already-escaped text as an attribute value: no tags, no tokens."""
-        return re.sub(r"<[^>]*>", "", restore(s))
-
-    def emphasis(s: str) -> str:
-        s = BOLD.sub(r"<strong>\1</strong>", s)
-        s = ITALIC_STAR.sub(r"<em>\1</em>", s)
-        return ITALIC_UNDER.sub(r"<em>\1</em>", s)
-
-    def image(m: re.Match) -> str:
-        title = f' title="{attr(m.group(3))}"' if m.group(3) is not None else ""
-        return stash(f'<img src="{attr(m.group(2))}" alt="{attr(m.group(1))}"{title} loading="lazy">')
-
-    def link(m: re.Match) -> str:
-        href = attr(m.group(2))
-        if re.match(r"\s*(javascript|vbscript|data):", html.unescape(href), re.IGNORECASE):
-            href = "#"
-        tag = f' href="{href}"'
-        if m.group(3) is not None:
-            tag += f' title="{attr(m.group(3))}"'
-        if href.startswith(("http://", "https://")):
-            tag += ' rel="noopener"'
-        return stash(f"<a{tag}>{emphasis(m.group(1))}</a>")
-
-    def autolink(m: re.Match) -> str:
-        url = attr(m.group(1))
-        return stash(f'<a href="{url}" rel="noopener">{url}</a>')
-
-    text = text.replace("\x01", stash("<br>"))  # hard break marker from paragraphs
-    text = CODE_SPAN.sub(lambda m: stash(f"<code>{html.escape(m.group(2))}</code>"), text)
-    text = BACKSLASH.sub(lambda m: stash(html.escape(m.group(1))), text)
-    text = html.escape(text)
-    text = IMAGE.sub(image, text)
-    text = LINK.sub(link, text)
-    text = AUTOLINK.sub(autolink, text)
-    return restore(emphasis(text))
+    return PLACEHOLDER.sub(substitute, text)
 
 
-def _unique_id(base: str, ids: set[str]) -> str:
-    candidate, k = base, 2
-    while candidate in ids:
-        candidate = f"{base}-{k}"
-        k += 1
-    ids.add(candidate)
-    return candidate
+# --- Resume -----------------------------------------------------------------
+
+def load_resume() -> dict:
+    path = CONTENT / "resume.toml"
+    if not path.exists():
+        return {}
+    with path.open("rb") as handle:
+        return tomllib.load(handle)
 
 
-def _split_row(line: str) -> list[str]:
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|") and not s.endswith("\\|"):
-        s = s[:-1]
-    return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+def _todo(value) -> bool:
+    return isinstance(value, str) and value.strip().startswith("TODO")
 
 
-def _align(cell: str) -> str | None:
-    left, right = cell.startswith(":"), cell.endswith(":")
-    if left and right:
-        return "center"
-    if right:
-        return "right"
-    if left:
-        return "left"
-    return None
+def _field(value) -> str:
+    """A field's text, or '' when it is missing or still a TODO placeholder."""
+    if value is None or _todo(value):
+        return ""
+    return str(value).strip()
 
 
-def _cell(tag: str, content: str, align: str | None) -> str:
-    style = f' style="text-align:{align}"' if align else ""
-    return f"<{tag}{style}>{render_inline(content)}</{tag}>"
+def find_todos(data, prefix: str = "") -> list[str]:
+    """Paths of every value still holding a TODO placeholder, e.g. experience[0].role."""
+    found: list[str] = []
+    if isinstance(data, dict):
+        for key, value in data.items():
+            found += find_todos(value, f"{prefix}.{key}" if prefix else key)
+    elif isinstance(data, list):
+        for index, value in enumerate(data):
+            found += find_todos(value, f"{prefix}[{index}]")
+    elif _todo(data):
+        found.append(prefix)
+    return found
 
 
-def _table(lines: list[str], start: int, head: list[str], sep: list[str]) -> tuple[str, int]:
-    aligns = [_align(c) for c in sep]
-    rows, j = [], start
-    while j < len(lines) and lines[j].strip() and "|" in lines[j]:
-        cells = _split_row(lines[j])
-        rows.append((cells + [""] * len(head))[: len(head)])
-        j += 1
-    ths = "".join(_cell("th", c, a) for c, a in zip(head, aligns))
-    trs = "".join(
-        "<tr>" + "".join(_cell("td", c, a) for c, a in zip(row, aligns)) + "</tr>"
-        for row in rows
+def _section(command: str, inner: str) -> str:
+    return f'<h2 class="cmd">{esc(command)}</h2>\n{inner}' if inner else ""
+
+
+def _entries(items: list, title_key: str, org_key: str, highlights_key: str | None = None) -> str:
+    out = []
+    for item in items:
+        title = _field(item.get(title_key))
+        if not title:
+            continue
+        org = _field(item.get(org_key))
+        dates = " – ".join(v for v in (_field(item.get("start")), _field(item.get("end"))) if v)
+        head = f'<strong class="entry-title">{esc(title)}</strong>'
+        if org:
+            head += f' <span class="entry-org">{esc(org)}</span>'
+        if dates:
+            head += f' <span class="entry-dates">{esc(dates)}</span>'
+        points = []
+        if highlights_key:
+            points = [render_inline(_field(h)) for h in item.get(highlights_key, []) if _field(h)]
+        listing = "<ul>" + "".join(f"<li>{p}</li>" for p in points) + "</ul>" if points else ""
+        out.append(f'<div class="entry"><p class="entry-head">{head}</p>{listing}</div>')
+    return "".join(out)
+
+
+def _skill_rows(skills: dict) -> str:
+    rows = []
+    for group, values in skills.items():
+        if _todo(group) or not isinstance(values, list):
+            continue
+        items = [v for v in (_field(x) for x in values) if v]
+        if items:
+            rows.append(f'<p class="skill-row"><span class="skill-group">{esc(group)}</span> '
+                        f'{esc(", ".join(items))}</p>')
+    return "".join(rows)
+
+
+def _project_list(projects: list) -> str:
+    out = []
+    for project in projects:
+        name = _field(project.get("name"))
+        if not name:
+            continue
+        url = _field(project.get("url"))
+        title = f'<a href="{esc(url)}" rel="noopener">{esc(name)}</a>' if url else esc(name)
+        desc = _field(project.get("description"))
+        body = f"<p>{esc(desc)}</p>" if desc else ""
+        out.append(f'<div class="entry"><p class="entry-head">'
+                   f'<strong class="entry-title">{title}</strong></p>{body}</div>')
+    return "".join(out)
+
+
+def render_resume(data: dict) -> str:
+    """Body HTML for the resume page. TODO values and empty sections are left out."""
+    name = _field(data.get("name")) or SITE["author"]
+    parts = [f"<h1>{esc(name)}</h1>"]
+    if tagline := _field(data.get("tagline")):
+        parts.append(f'<p class="tagline">{esc(tagline)}</p>')
+    if location := _field(data.get("location")):
+        parts.append(f'<p class="post-meta">{esc(location)}</p>')
+    links = [f'<a href="{esc(url)}" rel="noopener">{esc(label)}</a>'
+             for label, url in ((_field(l.get("label")), _field(l.get("url")))
+                                for l in data.get("links", []))
+             if label and url]
+    if links:
+        parts.append('<p class="resume-links">' + " ".join(f"[{link}]" for link in links) + "</p>")
+
+    summary = _field(data.get("summary"))
+    parts.append(_section("cat summary.txt", f"<p>{render_inline(summary)}</p>" if summary else ""))
+    parts.append(_section("cat experience.log",
+                          _entries(data.get("experience", []), "role", "org", "highlights")))
+    parts.append(_section("cat education.log",
+                          _entries(data.get("education", []), "qualification", "institution")))
+    parts.append(_section("ls skills/", _skill_rows(data.get("skills", {}))))
+    parts.append(_section("ls projects/", _project_list(data.get("projects", []))))
+    return "\n".join(p for p in parts if p)
+
+
+# --- Pages ------------------------------------------------------------------
+
+def page(content: str, *, title: str | None, description: str, path: str,
+         prompt_path: str, active: str | None = None, og_type: str = "website") -> str:
+    """Wrap a page fragment in base.html."""
+    page_title = f"{title} · {SITE['title']}" if title else SITE["title"]
+    nav = {name: (' aria-current="page"' if name == active else "")
+           for name in ("home", "posts", "resume")}
+    return render_template(
+        "base.html",
+        lang=esc(SITE["lang"]),
+        page_title=esc(page_title),
+        description=esc(description),
+        canonical=esc(SITE["base_url"] + path),
+        og_type=og_type,
+        site_title=esc(SITE["title"]),
+        prompt_user=esc(SITE["prompt_user"]),
+        prompt_host=esc(SITE["prompt_host"]),
+        prompt_path=esc(prompt_path),
+        nav_home=nav["home"],
+        nav_posts=nav["posts"],
+        nav_resume=nav["resume"],
+        year=datetime.now().year,
+        author=esc(SITE["author"]),
+        content=content,
     )
-    return (
-        '<div class="table-wrap"><table>'
-        f"<thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table></div>",
-        j,
-    )
 
 
-def _starts_block(s: str) -> bool:
-    return bool(
-        (s.startswith("```") and FENCE.fullmatch(s))
-        or HEADING.fullmatch(s)
-        or HR.fullmatch(s)
-        or s.startswith(">")
-        or UL.fullmatch(s)
-        or OL.fullmatch(s)
-    )
-
-
-def _join_paragraph(lines: list[str]) -> str:
-    """Join paragraph lines with spaces; two trailing spaces or a backslash give a hard break."""
-    text = ""
-    for k, raw in enumerate(lines):
-        piece = raw.strip()
-        if k == len(lines) - 1:
-            text += piece
-        elif raw.endswith("  "):
-            text += piece + "\x01"
-        elif piece.endswith("\\") and not piece.endswith("\\\\"):
-            text += piece[:-1] + "\x01"
-        else:
-            text += piece + " "
-    return text
-
-
-def _parse_list(lines: list[str], i: int, tag: str, ids: set[str], depth: int) -> tuple[str, int]:
-    """Parse consecutive items of one list. Returns (html, index after the list)."""
-    item_re = UL if tag == "ul" else OL
-    n = len(lines)
-    items: list[tuple[bool, list[tuple[str, str]]]] = []
-    while True:
-        first = item_re.fullmatch(lines[i].strip()).group(2)
-        i += 1
-        cont: list[str] = []
-        while i < n:
-            line = lines[i]
-            if line.strip() and line[0] in " \t":
-                cont.append(line)
-                i += 1
-            elif not line.strip():
-                j = i
-                while j < n and not lines[j].strip():
-                    j += 1
-                if j < n and lines[j][0] in " \t":
-                    cont.extend([""] * (j - i))
-                    i = j
-                else:
-                    break
-            else:
-                break
-        indents = [len(c) - len(c.lstrip()) for c in cont if c.strip()]
-        if indents:
-            cut = min(indents)
-            cont = [c[cut:] if c.strip() else "" for c in cont]
-        body = [first] + cont
-        loose = any(not b.strip() for b in body)
-        items.append((loose, _blocks(body, ids, depth + 1)))
-
-        j = i
-        while j < n and not lines[j].strip():
-            j += 1
-        if j < n and not lines[j][0].isspace() and item_re.fullmatch(lines[j].strip()):
-            i = j
-        else:
-            break
-
-    lis = []
-    for loose, blocks in items:
-        inner = "".join(
-            f"<p>{payload}</p>" if kind == "p" and loose else payload
-            for kind, payload in blocks
+def render_post_list(posts: list[Post]) -> str:
+    items = []
+    for post in posts:
+        iso = post.date.isoformat()
+        items.append(
+            f'  <li><time datetime="{iso}">{iso}</time> '
+            f'<a href="{post.url}">{esc(post.title)}</a>\n'
+            f'      <span class="post-desc">{esc(post.description)}</span></li>'
         )
-        lis.append(f"<li>{inner}</li>")
-    return f"<{tag}>{''.join(lis)}</{tag}>", i
+    return '<ul class="post-list">\n' + "\n".join(items) + "\n</ul>"
 
 
-def _blocks(lines: list[str], ids: set[str], depth: int = 0) -> list[tuple[str, str]]:
-    """Parse lines into (kind, html) blocks. Kind 'p' holds inline HTML to be wrapped in <p>."""
-    out: list[tuple[str, str]] = []
-    n = len(lines)
-    i = 0
-    while i < n:
-        s = lines[i].strip()
-        if not s:
-            i += 1
-            continue
-
-        fence = FENCE.fullmatch(s) if s.startswith("```") else None
-        if fence:
-            lang = fence.group(1)
-            j = i + 1
-            body = []
-            while j < n and lines[j].strip() != "```":
-                body.append(lines[j])
-                j += 1
-            cls = f' class="language-{html.escape(lang)}"' if lang else ""
-            out.append(("html", f"<pre><code{cls}>{html.escape(chr(10).join(body))}</code></pre>"))
-            i = j + 1
-            continue
-
-        heading = HEADING.fullmatch(s)
-        if heading:
-            level = len(heading.group(1))
-            text = heading.group(2).strip()
-            anchor = _unique_id(slugify(text) or "section", ids)
-            out.append(("html", f'<h{level} id="{anchor}">{render_inline(text)}</h{level}>'))
-            i += 1
-            continue
-
-        if HR.fullmatch(s):
-            out.append(("html", "<hr>"))
-            i += 1
-            continue
-
-        if s.startswith(">") and depth < MAX_NEST:
-            inner = []
-            while i < n and lines[i].strip().startswith(">"):
-                inner.append(re.sub(r"^\s*> ?", "", lines[i], count=1))
-                i += 1
-            out.append(("html", f"<blockquote>{_render(_blocks(inner, ids, depth + 1))}</blockquote>"))
-            continue
-
-        if (UL.fullmatch(s) or OL.fullmatch(s)) and depth < MAX_NEST:
-            tag = "ul" if UL.fullmatch(s) else "ol"
-            list_html, i = _parse_list(lines, i, tag, ids, depth)
-            out.append(("html", list_html))
-            continue
-
-        if "|" in s and i + 1 < n and "|" in lines[i + 1]:
-            head = _split_row(s)
-            sep = _split_row(lines[i + 1])
-            if len(sep) == len(head) and all(ALIGN_CELL.fullmatch(c) for c in sep):
-                table_html, i = _table(lines, i + 2, head, sep)
-                out.append(("html", table_html))
-                continue
-
-        if RAW_HTML.match(s):
-            j = i
-            while j < n and lines[j].strip():
-                j += 1
-            out.append(("html", "\n".join(lines[i:j])))
-            i = j
-            continue
-
-        j = i
-        while j < n and lines[j].strip() and (j == i or not _starts_block(lines[j].strip())):
-            j += 1
-        out.append(("p", render_inline(_join_paragraph(lines[i:j]))))
-        i = j
-    return out
+def home_page(posts: list[Post], resume: dict) -> str:
+    summary = _field(resume.get("summary"))
+    intro = f"<p>{render_inline(summary)}</p>" if summary else f"<p>{esc(SITE['description'])}</p>"
+    content = render_template(
+        "home.html",
+        site_title=esc(SITE["title"]),
+        intro=intro,
+        post_list=render_post_list(posts[:5]),
+    )
+    return page(content, title=None, description=SITE["description"], path="/",
+                prompt_path="~", active="home")
 
 
-def _render(blocks: list[tuple[str, str]]) -> str:
-    return "\n".join(f"<p>{p}</p>" if kind == "p" else p for kind, p in blocks)
+def posts_page(posts: list[Post]) -> str:
+    content = render_template(
+        "posts.html",
+        post_list=render_post_list(posts) if posts else "<p>No posts yet.</p>",
+    )
+    return page(content, title="Posts", description=SITE["description"], path="/posts/",
+                prompt_path="~/posts", active="posts")
 
 
-def render_markdown(text: str) -> str:
-    """Render the supported Markdown subset to an HTML fragment. Never raises on text input."""
-    text = text.replace("\x00", "�").replace("\x01", "�")
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    return _render(_blocks(lines, set()))
+def post_page(post: Post, newer: Post | None, older: Post | None) -> str:
+    newer_link = (f'<a href="{newer.url}">← newer: {esc(newer.title)}</a>' if newer else "")
+    older_link = (f'<a href="{older.url}">older: {esc(older.title)} →</a>' if older else "")
+    words = len(post.body_md.split())
+    content = render_template(
+        "post.html",
+        title=esc(post.title),
+        date_iso=post.date.isoformat(),
+        reading_time=max(1, round(words / READING_WPM)),
+        body=post.html,
+        newer_link=newer_link,
+        older_link=older_link,
+    )
+    return page(content, title=post.title, description=post.description, path=post.url,
+                prompt_path=f"~{post.url.rstrip('/')}", active="posts", og_type="article")
 
 
-def build() -> None:
-    """Recreate dist/ from scratch: copy static assets and add .nojekyll."""
+def resume_page(resume: dict) -> str:
+    content = render_template("resume.html", body=render_resume(resume))
+    return page(content, title="Resume", description=SITE["description"], path="/resume/",
+                prompt_path="~/resume", active="resume")
+
+
+def not_found_page() -> str:
+    content = render_template("404.html", prompt_path="~/404")
+    return page(content, title="404", description=SITE["description"], path="/404.html",
+                prompt_path="~/404")
+
+
+# --- Feed and sitemap -------------------------------------------------------
+
+def _absolute_urls(fragment: str) -> str:
+    """Make root-relative href/src values absolute, for feed readers."""
+    base = SITE["base_url"]
+    return re.sub(r'(href|src)="/(?!/)', lambda m: f'{m.group(1)}="{base}/', fragment)
+
+
+def _cdata(text: str) -> str:
+    return text.replace("]]>", "]]]]><![CDATA[>")
+
+
+def feed_xml(published: list[Post]) -> str:
+    base = SITE["base_url"]
+    items = []
+    for post in published[:FEED_LIMIT]:
+        link = base + post.url
+        pub = datetime.combine(post.date, datetime.min.time(), tzinfo=timezone.utc)
+        items.append(
+            "<item>"
+            f"<title>{xml_escape(post.title)}</title>"
+            f"<link>{xml_escape(link)}</link>"
+            f'<guid isPermaLink="true">{xml_escape(link)}</guid>'
+            f"<pubDate>{format_datetime(pub)}</pubDate>"
+            f"<description><![CDATA[{_cdata(_absolute_urls(post.html))}]]></description>"
+            "</item>"
+        )
+    head = (
+        '<?xml version="1.0" encoding="utf-8"?>\n<rss version="2.0">\n<channel>\n'
+        f"<title>{xml_escape(SITE['title'])}</title>\n"
+        f"<link>{xml_escape(base + '/')}</link>\n"
+        f"<description>{xml_escape(SITE['description'])}</description>\n"
+        f"<language>{SITE['lang']}</language>\n"
+        f"<lastBuildDate>{format_datetime(datetime.now(timezone.utc))}</lastBuildDate>\n"
+    )
+    return head + "\n".join(items) + "\n</channel>\n</rss>\n"
+
+
+def sitemap_xml(posts: list[Post]) -> str:
+    base = SITE["base_url"]
+    entries = [f"<url><loc>{xml_escape(base + path)}</loc></url>" for path in ("/", "/posts/", "/resume/")]
+    for post in posts:
+        entries.append(f"<url><loc>{xml_escape(base + post.url)}</loc>"
+                       f"<lastmod>{post.date.isoformat()}</lastmod></url>")
+    return ('<?xml version="1.0" encoding="utf-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + "\n".join(entries) + "\n</urlset>\n")
+
+
+# --- Build ------------------------------------------------------------------
+
+def render_site(include_drafts: bool) -> tuple[dict[str, str], int, list[str]]:
+    """Render every output file in memory. Returns (rel path -> text, post count, TODO paths).
+
+    Nothing is written here, so a bad post leaves the existing dist/ untouched.
+    """
+    posts = load_posts(include_drafts)
+    for post in posts:
+        post.html = render_markdown(post.body_md)
+    published = [p for p in posts if not p.draft]
+    resume = load_resume()
+
+    files = {
+        "index.html": home_page(posts, resume),
+        "posts/index.html": posts_page(posts),
+        "resume/index.html": resume_page(resume),
+        "404.html": not_found_page(),
+        "feed.xml": feed_xml(published),
+        "sitemap.xml": sitemap_xml(posts),
+    }
+    for index, post in enumerate(posts):
+        newer = posts[index - 1] if index > 0 else None
+        older = posts[index + 1] if index + 1 < len(posts) else None
+        files[post.url.strip("/") + "/index.html"] = post_page(post, newer, older)
+    return files, len(posts), find_todos(resume)
+
+
+def build(include_drafts: bool = False) -> None:
+    """Build the whole site into DIST.
+
+    Post bodies must start their own headings at ## : the post title is the page's h1.
+    """
+    started = time.perf_counter()
+    files, post_count, todos = render_site(include_drafts)
+    if todos:
+        print(f"warning: content/resume.toml still has TODO in: {', '.join(todos)}", file=sys.stderr)
+
     if DIST.exists():
         shutil.rmtree(DIST)
     DIST.mkdir(parents=True)
     if STATIC.exists():
         shutil.copytree(STATIC, DIST / "static")
     (DIST / ".nojekyll").write_text("", encoding="utf-8")
+    for rel, text in files.items():
+        target = DIST / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    pages = sum(1 for rel in files if rel.endswith(".html"))
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    print(f"built {post_count} posts, {pages} pages in {elapsed_ms} ms")
 
 
-def not_implemented(name: str) -> int:
-    print(f"{name}: not implemented", file=sys.stderr)
-    return 1
+# --- Authoring: new and serve -----------------------------------------------
+
+def new_post(title: str) -> Path:
+    """Create a draft post file for today. Refuses to overwrite an existing file."""
+    slug = slugify(title)
+    if not slug:
+        raise ValueError("title needs at least one letter or digit to make a filename")
+    today = date.today().isoformat()
+    target = CONTENT / "posts" / f"{today}-{slug}.md"
+    if target.exists():
+        raise FileExistsError(f"{target} already exists")
+    single_line = " ".join(title.split())
+    quote = '"' if "'" in single_line else "'"
+    text = (f"---\ntitle: {quote}{single_line.replace(quote, '’')}{quote}\n"
+            f"date: {today}\ndescription:\ndraft: true\n---\n\n")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+WATCH_INTERVAL = 1.0
+
+
+def _watched_files() -> list[Path]:
+    files = [ROOT / "build.py", ROOT / "mdrender.py"]
+    for folder in (CONTENT, TEMPLATES, STATIC):
+        if folder.exists():
+            files += [p for p in folder.rglob("*") if p.is_file()]
+    return files
+
+
+def _snapshot() -> dict[Path, float]:
+    snap: dict[Path, float] = {}
+    for path in _watched_files():
+        try:
+            snap[path] = path.stat().st_mtime
+        except OSError:  # removed between listing and stat
+            pass
+    return snap
+
+
+def _watch(stop: threading.Event, include_drafts: bool) -> None:
+    seen = _snapshot()
+    while not stop.wait(WATCH_INTERVAL):
+        current = _snapshot()
+        if current != seen:
+            seen = current
+            try:
+                build(include_drafts)
+            except Exception as exc:  # keep serving the last good output
+                print(f"rebuild failed: {exc}", file=sys.stderr)
+
+
+class SiteHandler(SimpleHTTPRequestHandler):
+    def send_error(self, code, message=None, explain=None):
+        not_found = DIST / "404.html"
+        if code != HTTPStatus.NOT_FOUND or not not_found.is_file():
+            return super().send_error(code, message, explain)
+        body = not_found.read_bytes()
+        self.send_response(HTTPStatus.NOT_FOUND)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+
+def serve(port: int, include_drafts: bool) -> int:
+    try:
+        build(include_drafts)
+    except Exception as exc:
+        print(f"build failed: {exc}", file=sys.stderr)
+        return 1
+    handler = functools.partial(SiteHandler, directory=str(DIST))
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    stop = threading.Event()
+    threading.Thread(target=_watch, args=(stop, include_drafts), daemon=True).start()
+    print(f"serving {DIST} at http://127.0.0.1:{port}/ (Ctrl-C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        stop.set()
+        server.server_close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="build.py", description=SITE["title"])
     subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("build", help="build into dist/ (default)")
-    subparsers.add_parser("serve", help="build, serve and rebuild on change")
-    new = subparsers.add_parser("new", help="scaffold a new post")
-    new.add_argument("title", nargs="?", help="post title")
+    build_cmd = subparsers.add_parser("build", help="build into dist/ (default)")
+    build_cmd.add_argument("--drafts", action="store_true", help="include draft posts")
+    serve_cmd = subparsers.add_parser("serve", help="build, serve and rebuild on change")
+    serve_cmd.add_argument("--port", type=int, default=8000)
+    serve_cmd.add_argument("--drafts", action="store_true", help="include draft posts")
+    new_cmd = subparsers.add_parser("new", help="scaffold a draft post")
+    new_cmd.add_argument("title", help="post title")
     args = parser.parse_args(argv)
 
     command = args.command or "build"
     if command == "build":
-        build()
+        try:
+            build(getattr(args, "drafts", False))
+        except Exception as exc:
+            print(f"build failed: {exc}", file=sys.stderr)
+            return 1
         return 0
     if command == "serve":
-        return not_implemented("serve")
+        return serve(args.port, args.drafts)
     if command == "new":
-        return not_implemented("new")
+        try:
+            path = new_post(args.title)
+        except (ValueError, FileExistsError) as exc:
+            print(f"new: {exc}", file=sys.stderr)
+            return 1
+        try:
+            print(path.relative_to(ROOT))
+        except ValueError:  # content lives outside the repo (tests)
+            print(path)
+        return 0
     parser.error(f"unknown command: {command}")
     return 2  # pragma: no cover
 

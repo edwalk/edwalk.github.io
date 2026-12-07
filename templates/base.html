@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }}</title>
+  <meta name="description" content="{{ description }}">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0c0f0d">
+  <link rel="canonical" href="{{ canonical }}">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="alternate" type="application/rss+xml" title="{{ site_title }}" href="/feed.xml">
+  <link rel="preload" href="/static/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <meta property="og:title" content="{{ page_title }}">
+  <meta property="og:description" content="{{ description }}">
+  <meta property="og:type" content="{{ og_type }}">
+  <meta property="og:url" content="{{ canonical }}">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <p class="prompt"><a href="/" class="prompt-id"><span class="prompt-user">{{ prompt_user }}</span>@<span class="prompt-host">{{ prompt_host }}</span></a>:<span class="prompt-path">{{ prompt_path }}</span>$ <span class="cursor" aria-hidden="true"></span></p>
+    <nav aria-label="Main">
+      <a href="/"{{ nav_home }}>home</a>
+      <a href="/posts/"{{ nav_posts }}>posts</a>
+      <a href="/resume/"{{ nav_resume }}>resume</a>
+      <a href="/feed.xml">rss</a>
+    </nav>
+  </header>
+  <main id="main">
+{{ content }}
+  </main>
+  <footer class="site-footer">
+    <p>© {{ year }} {{ author }} · built with one Python script and no npm</p>
+  </footer>
+  <script src="/static/js/main.js" defer></script>
+</body>
+</html>

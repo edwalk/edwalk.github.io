@@ -1,6 +1,15 @@
+import contextlib
+import functools
+import http.server
+import io
 import random
+import re
 import sys
 import tempfile
+import threading
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
 import unittest
 from datetime import date
 from pathlib import Path
@@ -396,6 +405,287 @@ class RenderRobustnessTest(unittest.TestCase):
             text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 300)))
             with self.subTest(text=text):
                 self.assertIsInstance(build.render_markdown(text), str)
+
+
+class RenderTemplateTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.object(build, "TEMPLATES", Path(self._tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_fills_placeholders_with_or_without_spaces(self):
+        (Path(self._tmp.name) / "t.html").write_text("{{a}} and {{ b }}", encoding="utf-8")
+        self.assertEqual(build.render_template("t.html", a=1, b="x"), "1 and x")
+
+    def test_missing_key_raises_naming_template_and_key(self):
+        (Path(self._tmp.name) / "t.html").write_text("{{ a }} {{ missing }}", encoding="utf-8")
+        with self.assertRaisesRegex(KeyError, "t.html.*missing"):
+            build.render_template("t.html", a=1)
+
+
+class BuildTest(unittest.TestCase):
+    """Build into a temporary dist/ from a temporary content/ and static/."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.content = root / "content"
+        (self.content / "posts").mkdir(parents=True)
+        self.static = root / "static"
+        (self.static / "css").mkdir(parents=True)
+        (self.static / "css" / "style.css").write_text("body{}", encoding="utf-8")
+        self.dist = root / "dist"
+        for name, value in (("CONTENT", self.content), ("STATIC", self.static), ("DIST", self.dist)):
+            patcher = mock.patch.object(build, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.write_post("2026-07-05-live.md",
+                        "---\ntitle: 'A <b> & C'\ndescription: Live one.\n---\n"
+                        "## Section\n\nHello world.\n")
+        self.write_post("2026-07-06-wip.md", "---\ntitle: Work in progress\ndraft: true\n---\nSoon.\n")
+
+    def write_post(self, name, text):
+        (self.content / "posts" / name).write_text(text, encoding="utf-8")
+
+    def build(self, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            build.build(**kwargs)
+        return out.getvalue()
+
+    def test_build_writes_every_expected_file(self):
+        self.build()
+        for rel in ("index.html", "posts/index.html", "posts/live/index.html",
+                    "resume/index.html", "404.html", "feed.xml", "sitemap.xml",
+                    ".nojekyll", "static/css/style.css"):
+            with self.subTest(rel=rel):
+                self.assertTrue((self.dist / rel).is_file())
+
+    def test_summary_line_reports_posts_pages_and_time(self):
+        summary = self.build()
+        self.assertRegex(summary, r"^built 1 posts, 5 pages in \d+ ms\n$")
+
+    def test_post_title_is_escaped_everywhere(self):
+        self.build()
+        page = (self.dist / "posts" / "live" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("A &lt;b&gt; &amp; C", page)
+        self.assertNotIn("<b>", page)
+
+    def test_post_body_is_rendered_markdown(self):
+        self.build()
+        page = (self.dist / "posts" / "live" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<h2 id="section">Section</h2>', page)
+        self.assertIn("<p>Hello world.</p>", page)
+
+    def test_drafts_absent_by_default_and_present_when_requested(self):
+        self.build()
+        self.assertFalse((self.dist / "posts" / "wip").exists())
+        self.build(include_drafts=True)
+        self.assertTrue((self.dist / "posts" / "wip" / "index.html").is_file())
+
+    def test_posts_page_says_so_when_there_are_none(self):
+        for post in (self.content / "posts").glob("*.md"):
+            post.unlink()
+        self.build()
+        self.assertIn("No posts yet.", (self.dist / "posts" / "index.html").read_text(encoding="utf-8"))
+
+
+class InternalLinkTest(unittest.TestCase):
+    """Every root-relative href/src in the real site must map to a file in dist/."""
+
+    def test_internal_links_and_sources_resolve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            with mock.patch.object(build, "DIST", dist), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build.build()
+
+            missing = []
+            for page in sorted(dist.rglob("*.html")):
+                text = page.read_text(encoding="utf-8")
+                for url in re.findall(r'(?:href|src)="(/[^"]*)"', text):
+                    path = url.split("#")[0].split("?")[0].lstrip("/")
+                    if not path or path.endswith("/"):
+                        target = dist / path / "index.html"
+                    else:
+                        target = dist / path
+                    if not target.is_file():
+                        missing.append(f"{page.relative_to(dist)} -> {url}")
+            self.assertEqual(missing, [])
+
+
+class LoadPostsDescriptionTest(unittest.TestCase):
+    def test_empty_description_line_uses_generated_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "posts").mkdir()
+            (Path(tmp) / "posts" / "2026-07-05-e.md").write_text(
+                "---\ntitle: E\ndescription:\n---\nGenerated from body.\n", encoding="utf-8")
+            with mock.patch.object(build, "CONTENT", Path(tmp)):
+                (post,) = build.load_posts(include_drafts=False)
+        self.assertEqual(post.description, "Generated from body.")
+
+
+RESUME = {
+    "name": "Ada Tester",
+    "tagline": "Analyst",
+    "location": "Somewhere",
+    "summary": "Builds <things> & *more*.",
+    "links": [{"label": "github", "url": "https://github.com/x"},
+              {"label": "TODO", "url": "TODO"}],
+    "experience": [
+        {"role": "Analyst", "org": "Acme", "start": "2023-04", "end": "present",
+         "highlights": ["Did **x**", "TODO: y"]},
+        {"role": "TODO", "org": "Ghost", "start": "2020", "end": "2021", "highlights": []},
+    ],
+    "education": [{"qualification": "BSc", "institution": "Uni", "start": "2015", "end": "2018"}],
+    "skills": {"languages": ["python", "TODO"], "tools": ["TODO"]},
+    "projects": [
+        {"name": "Thing", "url": "", "description": "Does a thing"},
+        {"name": "Other", "url": "https://o.example/", "description": "TODO"},
+    ],
+}
+
+
+class ResumeTest(unittest.TestCase):
+    def test_filled_fixture_renders_each_section(self):
+        out = build.render_resume(RESUME)
+        for heading in ("cat summary.txt", "cat experience.log", "cat education.log",
+                        "ls skills/", "ls projects/"):
+            self.assertIn(f'<h2 class="cmd">{heading}</h2>', out)
+        self.assertIn("<strong>x</strong>", out)
+        self.assertIn("2023-04 – present", out)
+        self.assertIn("BSc", out)
+        self.assertIn("python", out)
+
+    def test_todo_fields_and_entries_are_omitted(self):
+        out = build.render_resume(RESUME)
+        self.assertNotIn("TODO", out)
+        self.assertNotIn("Ghost", out)
+        self.assertNotIn("tools", out)
+        self.assertIn("Does a thing", out)
+
+    def test_empty_sections_are_omitted_with_heading(self):
+        out = build.render_resume({"name": "Only Name"})
+        self.assertIn("<h1>Only Name</h1>", out)
+        self.assertNotIn("cat experience.log", out)
+        self.assertNotIn("ls projects/", out)
+
+    def test_empty_url_gives_unlinked_project_name(self):
+        out = build.render_resume(RESUME)
+        self.assertIn('<strong class="entry-title">Thing</strong>', out)
+        self.assertNotIn('href=""', out)
+
+    def test_resume_text_is_escaped(self):
+        out = build.render_resume(RESUME)
+        self.assertIn("Builds &lt;things&gt; &amp; <em>more</em>.", out)
+        self.assertNotIn("<things>", out)
+
+    def test_find_todos_reports_paths(self):
+        todos = build.find_todos(RESUME)
+        self.assertIn("experience[1].role", todos)
+        self.assertIn("links[1].label", todos)
+        self.assertNotIn("name", todos)
+
+
+class NewPostTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.content = Path(self._tmp.name)
+        (self.content / "posts").mkdir()
+        patcher = mock.patch.object(build, "CONTENT", self.content)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_creates_draft_with_front_matter(self):
+        path = build.new_post("My Great Post!")
+        today = date.today().isoformat()
+        self.assertEqual(path.name, f"{today}-my-great-post.md")
+        meta, body = build.parse_front_matter(path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["title"], "My Great Post!")
+        self.assertEqual(meta["date"], today)
+        self.assertEqual(meta["description"], "")
+        self.assertIs(meta["draft"], True)
+        self.assertEqual(body.strip(), "")
+
+    def test_refuses_to_overwrite(self):
+        build.new_post("Dup")
+        with self.assertRaises(FileExistsError):
+            build.new_post("Dup")
+
+    def test_cli_exit_codes(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(build.main(["new", "Cli post"]), 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(build.main(["new", "Cli post"]), 1)
+
+
+class FeedAndServeTest(unittest.TestCase):
+    """Uses the same temporary site as BuildTest: one live post and one draft."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.content = root / "content"
+        (self.content / "posts").mkdir(parents=True)
+        self.static = root / "static"
+        self.static.mkdir()
+        self.dist = root / "dist"
+        for name, value in (("CONTENT", self.content), ("STATIC", self.static), ("DIST", self.dist)):
+            patcher = mock.patch.object(build, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        (self.content / "posts" / "2026-07-05-live.md").write_text(
+            "---\ntitle: 'Live & <kind>'\n---\nSee [older](/posts/old/) and ![i](/static/i.png).\n",
+            encoding="utf-8")
+        (self.content / "posts" / "2026-07-06-wip.md").write_text(
+            "---\ntitle: Work in progress\ndraft: true\n---\nSoon.\n", encoding="utf-8")
+
+    def quiet_build(self, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            build.build(**kwargs)
+
+    def test_feed_parses_and_has_one_item_per_published_post(self):
+        self.quiet_build()
+        channel = ET.parse(self.dist / "feed.xml").getroot().find("channel")
+        self.assertEqual(len(channel.findall("item")), 1)
+        self.quiet_build(include_drafts=True)
+        channel = ET.parse(self.dist / "feed.xml").getroot().find("channel")
+        self.assertEqual([i.findtext("title") for i in channel.findall("item")], ["Live & <kind>"])
+
+    def test_feed_links_and_images_are_absolute(self):
+        self.quiet_build()
+        item = ET.parse(self.dist / "feed.xml").getroot().find("channel/item")
+        self.assertEqual(item.findtext("link"), "https://edwalk.github.io/posts/live/")
+        self.assertEqual(item.find("guid").get("isPermaLink"), "true")
+        body = item.findtext("description")
+        self.assertIn('href="https://edwalk.github.io/posts/old/"', body)
+        self.assertIn('src="https://edwalk.github.io/static/i.png"', body)
+
+    def test_sitemap_parses_and_lists_pages(self):
+        self.quiet_build()
+        root = ET.parse(self.dist / "sitemap.xml").getroot()
+        ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+        locs = [u.findtext("s:loc", namespaces=ns) for u in root.findall("s:url", ns)]
+        self.assertIn("https://edwalk.github.io/", locs)
+        self.assertIn("https://edwalk.github.io/posts/live/", locs)
+        self.assertNotIn("https://edwalk.github.io/posts/wip/", locs)
+
+    def test_unknown_path_returns_styled_404(self):
+        self.quiet_build()
+        handler = functools.partial(build.SiteHandler, directory=str(self.dist))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/nope"
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(url)
+        self.assertEqual(caught.exception.code, 404)
+        self.assertIn("No such file or directory", caught.exception.read().decode("utf-8"))
 
 
 if __name__ == "__main__":

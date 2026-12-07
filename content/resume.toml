@@ -1,0 +1,40 @@
+name = "Edward Walker"
+tagline = "TODO: one line, e.g. role and focus"
+location = "TODO"
+summary = """
+TODO: two or three sentences. Shown on the home page under `whoami` and at the top of the resume.
+"""
+
+[[links]]
+label = "github"
+url = "https://github.com/edwalk"
+
+[[links]]
+label = "TODO"
+url = "TODO"
+
+[[experience]]
+role = "TODO"
+org = "TODO"
+start = "TODO"        # free text, e.g. "2023-04"
+end = "present"
+location = "TODO"
+highlights = [
+  "TODO: one achievement per line",
+]
+
+[[education]]
+qualification = "TODO"
+institution = "TODO"
+start = "TODO"
+end = "TODO"
+
+[skills]
+# group name = list of skills
+languages = ["TODO"]
+tools = ["TODO"]
+
+[[projects]]
+name = "TODO"
+url = ""
+description = "TODO"
