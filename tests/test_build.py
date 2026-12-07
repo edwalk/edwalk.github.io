@@ -227,6 +227,24 @@ class RenderBlockTest(unittest.TestCase):
     def test_fenced_code_without_language_has_no_class(self):
         self.assertEqual(self.render("```\ncode\n```"), "<pre><code>code</code></pre>")
 
+    def test_fence_info_string_after_language_is_ignored(self):
+        self.assertEqual(
+            self.render('```js title="x" extra\ncode\n```\n\nafter'),
+            '<pre><code class="language-js">code</code></pre>\n<p>after</p>',
+        )
+
+    def test_fence_language_is_escaped_with_info_string(self):
+        self.assertEqual(
+            self.render("```a&b<c extra\ncode\n```\n\nafter"),
+            '<pre><code class="language-a&amp;b&lt;c">code</code></pre>\n<p>after</p>',
+        )
+
+    def test_fence_with_info_string_interrupts_paragraph(self):
+        self.assertEqual(
+            self.render("text\n```sql example\nselect 1\n```\nafter"),
+            '<p>text</p>\n<pre><code class="language-sql">select 1</code></pre>\n<p>after</p>',
+        )
+
     def test_fenced_code_is_not_parsed_inline(self):
         self.assertEqual(
             self.render("```\n**not bold** `x` [a](b)\n```"),
@@ -346,6 +364,21 @@ class RenderInlineTest(unittest.TestCase):
         self.assertEqual(
             self.inline("[x](https://e.com/a_b_c)"),
             '<a href="https://e.com/a_b_c" rel="noopener">x</a>',
+        )
+
+    def test_link_url_with_parentheses(self):
+        self.assertEqual(
+            self.inline("[Corsi](https://en.wikipedia.org/wiki/Corsi_(statistic)) rocks"),
+            '<a href="https://en.wikipedia.org/wiki/Corsi_(statistic)" rel="noopener">Corsi</a> rocks',
+        )
+
+    def test_link_in_parentheses_keeps_closing_paren_outside(self):
+        self.assertEqual(self.inline("(see [x](/a))"), '(see <a href="/a">x</a>)')
+
+    def test_image_url_with_parentheses(self):
+        self.assertEqual(
+            self.inline("![chart](/img/shots_(5v5).png)"),
+            '<img src="/img/shots_(5v5).png" alt="chart" loading="lazy">',
         )
 
     def test_emphasis_inside_link_label(self):

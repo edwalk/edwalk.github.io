@@ -19,14 +19,15 @@ MAX_NEST = 8  # blockquote/list nesting beyond this is treated as plain text
 TOKEN = re.compile("\x00(\\d+)\x00")
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 BACKSLASH = re.compile(r"\\([\\`*_\[\]()#\-.!|<>])")
-IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)")
-LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;(.*?)&quot;)?\)")
+URL = r"((?:[^()\s]|\([^()\s]*\))+)"  # one level of balanced parentheses
+IMAGE = re.compile(r"!\[([^\]]*)\]\(" + URL + r"(?:\s+&quot;(.*?)&quot;)?\)")
+LINK = re.compile(r"\[([^\]]+)\]\(" + URL + r"(?:\s+&quot;(.*?)&quot;)?\)")
 AUTOLINK = re.compile(r"&lt;(https?://.+?)&gt;")
 BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
 ITALIC_STAR = re.compile(r"(?<![*\w])\*(?=\S)(.+?)(?<=\S)\*(?![*\w])")
 ITALIC_UNDER = re.compile(r"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)")
 HEADING = re.compile(r"(#{1,4}) (.+)")
-FENCE = re.compile(r"```\s*([^`\s]*)\s*")
+FENCE = re.compile(r"```\s*([^`\s]*)(?:\s[^`]*)?")  # language word, rest of info string ignored
 HR = re.compile(r"-{3,}|\*{3,}|_{3,}")
 UL = re.compile(r"([-*]) (.*)")
 OL = re.compile(r"(\d+)\. (.*)")
