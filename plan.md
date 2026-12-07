@@ -143,7 +143,7 @@ Implement:
 
 ---
 
-## - [ ] Task 3 — Markdown parser
+## - [x] Task 3 — Markdown parser
 
 **Files:** `build.py`, `tests/test_build.py`.
 

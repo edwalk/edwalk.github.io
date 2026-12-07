@@ -1,3 +1,4 @@
+import random
 import sys
 import tempfile
 import unittest
@@ -175,6 +176,226 @@ class LoadPostsTest(unittest.TestCase):
         self.write("2026-07-05-s.md", "---\ntitle: S\n---\nShort text here.\n")
         (post,) = build.load_posts(include_drafts=False)
         self.assertEqual(post.description, "Short text here.")
+
+
+class RenderBlockTest(unittest.TestCase):
+    def render(self, text):
+        return build.render_markdown(text)
+
+    def test_empty_input_returns_empty_string(self):
+        self.assertEqual(self.render(""), "")
+        self.assertEqual(self.render("\n\n  \n"), "")
+
+    def test_headings_one_to_four_with_slug_ids(self):
+        self.assertEqual(
+            self.render("# One\n## Two Words\n### Three\n#### Four!"),
+            '<h1 id="one">One</h1>\n<h2 id="two-words">Two Words</h2>\n'
+            '<h3 id="three">Three</h3>\n<h4 id="four">Four!</h4>',
+        )
+
+    def test_heading_needs_space_and_at_most_four_hashes(self):
+        self.assertEqual(self.render("#NoSpace"), "<p>#NoSpace</p>")
+        self.assertEqual(self.render("##### Five"), "<p>##### Five</p>")
+
+    def test_duplicate_heading_ids_get_suffixes(self):
+        self.assertEqual(
+            self.render("# Intro\n\n# Intro\n\n## Intro"),
+            '<h1 id="intro">Intro</h1>\n<h1 id="intro-2">Intro</h1>\n<h2 id="intro-3">Intro</h2>',
+        )
+
+    def test_paragraphs_join_lines_and_split_on_blank_lines(self):
+        self.assertEqual(
+            self.render("first line\nsecond line\n\nnew para"),
+            "<p>first line second line</p>\n<p>new para</p>",
+        )
+
+    def test_fenced_code_with_language(self):
+        self.assertEqual(
+            self.render("```python\nx = 1 < 2\n```"),
+            '<pre><code class="language-python">x = 1 &lt; 2</code></pre>',
+        )
+
+    def test_fenced_code_without_language_has_no_class(self):
+        self.assertEqual(self.render("```\ncode\n```"), "<pre><code>code</code></pre>")
+
+    def test_fenced_code_is_not_parsed_inline(self):
+        self.assertEqual(
+            self.render("```\n**not bold** `x` [a](b)\n```"),
+            "<pre><code>**not bold** `x` [a](b)</code></pre>",
+        )
+
+    def test_star_and_underscore_inside_fence_are_left_alone(self):
+        self.assertEqual(
+            self.render("```\n*a* _b_ snake_case\n```"),
+            "<pre><code>*a* _b_ snake_case</code></pre>",
+        )
+
+    def test_fence_containing_rule_and_heading_lines_is_literal(self):
+        self.assertEqual(
+            self.render("```\n---\n# not a heading\n```"),
+            "<pre><code>---\n# not a heading</code></pre>",
+        )
+
+    def test_blockquote_contains_paragraph(self):
+        self.assertEqual(
+            self.render("> quoted\n> more"),
+            "<blockquote><p>quoted more</p></blockquote>",
+        )
+
+    def test_blockquote_containing_list(self):
+        self.assertEqual(
+            self.render("> - a\n> - b"),
+            "<blockquote><ul><li>a</li><li>b</li></ul></blockquote>",
+        )
+
+    def test_unordered_list_accepts_dash_and_star(self):
+        self.assertEqual(self.render("- a\n* b"), "<ul><li>a</li><li>b</li></ul>")
+
+    def test_ordered_list(self):
+        self.assertEqual(self.render("1. one\n2. two"), "<ol><li>one</li><li>two</li></ol>")
+
+    def test_nested_list_two_levels_deep(self):
+        self.assertEqual(
+            self.render("- a\n  - b\n    - c\n- d"),
+            "<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ul>",
+        )
+
+    def test_loose_item_wraps_each_paragraph(self):
+        self.assertEqual(
+            self.render("- one\n\n  more\n- two"),
+            "<ul><li><p>one</p><p>more</p></li><li>two</li></ul>",
+        )
+
+    def test_horizontal_rules(self):
+        for rule in ("---", "***", "___", "-----"):
+            with self.subTest(rule=rule):
+                self.assertEqual(self.render(rule), "<hr>")
+
+    def test_table_with_left_centre_and_right_alignment(self):
+        self.assertEqual(
+            self.render("| Left | Centre | Right |\n| :--- | :---: | ---: |\n| a | b | c |"),
+            '<div class="table-wrap"><table><thead><tr>'
+            '<th style="text-align:left">Left</th>'
+            '<th style="text-align:center">Centre</th>'
+            '<th style="text-align:right">Right</th>'
+            "</tr></thead><tbody><tr>"
+            '<td style="text-align:left">a</td>'
+            '<td style="text-align:center">b</td>'
+            '<td style="text-align:right">c</td>'
+            "</tr></tbody></table></div>",
+        )
+
+    def test_table_without_alignment_has_no_style(self):
+        self.assertIn("<th>A</th>", self.render("| A | B |\n|---|---|\n| 1 | 2 |"))
+
+    def test_table_short_row_is_padded(self):
+        self.assertIn("<td></td>", self.render("| A | B |\n|---|---|\n| 1 |"))
+
+    def test_raw_html_block_passes_through_verbatim(self):
+        raw = '<div class="x">\nhi <b>there</b>\n</div>'
+        self.assertEqual(self.render(raw + "\n\nafter"), raw + "\n<p>after</p>")
+
+    def test_autolink_is_not_treated_as_raw_html(self):
+        self.assertEqual(
+            self.render("<https://example.com>"),
+            '<p><a href="https://example.com" rel="noopener">https://example.com</a></p>',
+        )
+
+
+class RenderInlineTest(unittest.TestCase):
+    def inline(self, text):
+        return build.render_inline(text)
+
+    def test_code_span(self):
+        self.assertEqual(self.inline("use `x*y*` here"), "use <code>x*y*</code> here")
+
+    def test_code_span_is_escaped(self):
+        self.assertEqual(self.inline("`<b>`"), "<code>&lt;b&gt;</code>")
+
+    def test_bold(self):
+        self.assertEqual(self.inline("**bold**"), "<strong>bold</strong>")
+
+    def test_italic_with_star_and_underscore(self):
+        self.assertEqual(self.inline("*one* and _two_"), "<em>one</em> and <em>two</em>")
+
+    def test_underscores_inside_words_are_literal(self):
+        self.assertEqual(self.inline("snake_case_name"), "snake_case_name")
+
+    def test_backslash_escapes(self):
+        self.assertEqual(self.inline(r"\*not em\* \_x\_ \#1"), "*not em* _x_ #1")
+
+    def test_link(self):
+        self.assertEqual(
+            self.inline('[site](https://example.com "Home")'),
+            '<a href="https://example.com" title="Home" rel="noopener">site</a>',
+        )
+
+    def test_relative_link_has_no_rel(self):
+        self.assertEqual(self.inline("[post](/posts/x/)"), '<a href="/posts/x/">post</a>')
+
+    def test_url_with_underscores_is_not_mangled(self):
+        self.assertEqual(
+            self.inline("[x](https://e.com/a_b_c)"),
+            '<a href="https://e.com/a_b_c" rel="noopener">x</a>',
+        )
+
+    def test_emphasis_inside_link_label(self):
+        self.assertEqual(self.inline("[**b**](/x)"), '<a href="/x"><strong>b</strong></a>')
+
+    def test_javascript_link_is_neutralised(self):
+        self.assertEqual(self.inline("[x](javascript:void)"), '<a href="#">x</a>')
+
+    def test_image_is_lazy(self):
+        self.assertEqual(
+            self.inline("![a cat](/static/cat.png)"),
+            '<img src="/static/cat.png" alt="a cat" loading="lazy">',
+        )
+
+    def test_image_with_title(self):
+        self.assertEqual(
+            self.inline('![a](/b.png "t")'),
+            '<img src="/b.png" alt="a" title="t" loading="lazy">',
+        )
+
+    def test_autolink(self):
+        self.assertEqual(
+            self.inline("<https://example.com>"),
+            '<a href="https://example.com" rel="noopener">https://example.com</a>',
+        )
+
+    def test_hard_break_from_two_trailing_spaces(self):
+        self.assertEqual(build.render_markdown("line one  \nline two"), "<p>line one<br>line two</p>")
+
+    def test_hard_break_from_trailing_backslash(self):
+        self.assertEqual(build.render_markdown("a\\\nb"), "<p>a<br>b</p>")
+
+    def test_other_text_is_escaped(self):
+        self.assertEqual(self.inline('a & "b" > c'), "a &amp; &quot;b&quot; &gt; c")
+
+    def test_script_in_paragraph_is_escaped_not_executed(self):
+        self.assertEqual(
+            build.render_markdown("Some text <script>alert(1)</script>"),
+            "<p>Some text &lt;script&gt;alert(1)&lt;/script&gt;</p>",
+        )
+
+
+class RenderRobustnessTest(unittest.TestCase):
+    def test_punctuation_soup_does_not_raise(self):
+        soup = "*_`[]()<>!#|\\-.:>\"'&=+{}~ \n\t" * 20
+        self.assertIsInstance(build.render_markdown(soup), str)
+
+    def test_deep_nesting_does_not_raise(self):
+        self.assertIsInstance(build.render_markdown(">" * 500 + " deep"), str)
+        self.assertIsInstance(build.render_markdown("  " * 200 + "- x"), str)
+        self.assertIsInstance(build.render_markdown("\n".join("- " * i + "x" for i in range(300))), str)
+
+    def test_random_text_does_not_raise(self):
+        rng = random.Random(0)
+        alphabet = "*_`[]()<>!#|\\-.:>\"'&=\n \t1234. ```"
+        for _ in range(300):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 300)))
+            with self.subTest(text=text):
+                self.assertIsInstance(build.render_markdown(text), str)
 
 
 if __name__ == "__main__":
